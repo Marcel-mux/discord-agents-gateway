@@ -1,6 +1,8 @@
-# Antigravity Discord Gateway
+# Discord Agents Gateway
 
-Gateway Discord bergaya **Hermes Agent** untuk mengontrol **Google Antigravity CLI (`agy`)** langsung dari Discord (HP maupun desktop) lewat dedicated channel atau DM.
+Gateway Discord bergaya **Hermes Agent** untuk mengontrol **Google Antigravity CLI (`agy`)** dan **OpenAI Codex CLI (`codex`)** langsung dari Discord (HP maupun desktop) lewat dedicated channel atau DM.
+
+> Unified repo: `agy_gateway/` (`--agent agy`) & `codex_gateway/` (`--agent codex`) dalam satu codebase & `.venv`, dengan systemd service dan `.env` masing-masing.
 
 ## Fitur
 - **Semua Channel atau Dedicated Channel & DM**: Secara default (jika `DISCORD_CHANNEL_IDS` dikosongkan), bot langsung aktif di **semua channel** di server (plus DM), dan tiap channel punya sesi `conversation_id` masing-masing.

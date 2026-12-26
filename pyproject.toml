@@ -1,6 +1,7 @@
 [project]
-name = "agy-discord-gateway"
-version = "0.1.0"
+name = "discord-agents-gateway"
+version = "0.2.0"
+description = "Multi-agent Discord gateways for Antigravity (agy) and OpenAI Codex CLI (codex)"
 requires-python = ">=3.11"
 
 [tool.pytest.ini_options]

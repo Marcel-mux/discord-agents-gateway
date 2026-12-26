@@ -157,6 +157,7 @@ class AgyRunner:
         self._cancelled_channels.discard(channel_id)
 
         accumulated = ""
+        activity_lines: list[str] = []
         final_text: str | None = None
         observed_conv_id = conversation_id
         duration_seconds: float | None = None
@@ -194,9 +195,17 @@ class AgyRunner:
                         )
                     if ev.text_delta:
                         accumulated += ev.text_delta
+                    status = _step_status_label(ev.step_type, ev.step_state)
+                    if ev.step_type and ev.step_type != "agent_response":
+                        if not activity_lines or activity_lines[-1] != status:
+                            activity_lines.append(status)
+                            if len(activity_lines) > 6:
+                                activity_lines.pop(0)
                     if on_progress is not None:
-                        status = _step_status_label(ev.step_type, ev.step_state)
-                        await on_progress(accumulated, status)
+                        preview_sections = ["\n".join(activity_lines)] if activity_lines else []
+                        if accumulated:
+                            preview_sections.append(accumulated)
+                        await on_progress("\n\n".join(preview_sections), status)
                 elif ev.event_type == "result":
                     if ev.usage:
                         last_usage = ev.usage

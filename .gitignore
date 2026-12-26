@@ -3,9 +3,9 @@
 .env.*
 !.env.example
 state.json*
-agy-gateway.service
+state.*.json*
+*.service
 .gateway_uploads/
-cv/
 __pycache__/
 *.pyc
 *.tmp
