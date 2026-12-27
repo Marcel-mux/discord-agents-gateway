@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import os
 import sys
+from pathlib import Path
+
+from gateway_common.launch import file_agent
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -25,7 +28,15 @@ def main(argv: list[str] | None = None) -> int:
         if os.environ.get("CODEX_WORKDIR") or os.environ.get("CODEX_BIN"):
             agent = "codex"
         else:
+            project = Path(__file__).resolve().parent
+            # Older units and shell instructions ran just "gateway.py start".
+            legacy = project / ".env"
             agent = "agy"
+            if not (project / ".env.agy").is_file() and "setup" not in args:
+                if legacy.is_file():
+                    agent = file_agent(legacy) or "agy"
+                elif (project / ".env.codex").is_file():
+                    agent = "codex"
 
     if agent == "codex":
         from codex_gateway.cli import main as codex_main

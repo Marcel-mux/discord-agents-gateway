@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from agy_gateway.formatting import parse_stream_event
+from gateway_common.turns import ChannelTurns
 
 ProgressCallback = Callable[[str, str], Awaitable[None]]
 
@@ -94,29 +95,15 @@ class AgyRunner:
 
     def __init__(self, agy_bin: str = "agy") -> None:
         self.agy_bin = agy_bin
-        self._active_procs: dict[int, asyncio.subprocess.Process] = {}
-        self._cancelled_channels: set[int] = set()
+        self.turns = ChannelTurns()
         self._models_cache: list[tuple[str, str]] = []
         self._models_cache_ts: float = 0.0
 
     def is_running(self, channel_id: int) -> bool:
-        """Return True if an `agy` turn is currently running in channel_id."""
-        proc = self._active_procs.get(channel_id)
-        return proc is not None and proc.returncode is None
+        return self.turns.busy(channel_id)
 
     async def stop(self, channel_id: int) -> bool:
-        """Terminate the active `agy` process for channel_id, if any."""
-        proc = self._active_procs.get(channel_id)
-        if proc is None or proc.returncode is not None:
-            return False
-        self._cancelled_channels.add(channel_id)
-        proc.terminate()
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=3.0)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-        return True
+        return await self.turns.stop(channel_id)
 
     async def run_prompt(
         self,
@@ -146,16 +133,28 @@ class AgyRunner:
             extra_dirs=extra_dirs,
         )
 
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=str(workdir),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            limit=4 * 1024 * 1024,
-        )
-        self._active_procs[channel_id] = proc
-        self._cancelled_channels.discard(channel_id)
+        with self.turns.reserve(channel_id) as turn:
+            try:
+                async with turn.spawn(cmd, workdir) as proc:
+                    if proc is None:
+                        return AgyRunResult(response="", conversation_id=conversation_id, cancelled=True)
+                    result = await self._read_output(proc, conversation_id, on_progress)
+            except (OSError, ValueError) as exc:
+                return AgyRunResult(
+                    response="", conversation_id=conversation_id, error=str(exc), exit_code=1,
+                    cancelled=turn.cancelled,
+                )
+            result.cancelled = turn.cancelled
+            if result.cancelled:
+                result.error = None
+            return result
 
+    async def _read_output(
+        self,
+        proc: asyncio.subprocess.Process,
+        conversation_id: str | None,
+        on_progress: ProgressCallback | None,
+    ) -> AgyRunResult:
         accumulated = ""
         activity_lines: list[str] = []
         final_text: str | None = None
@@ -220,17 +219,13 @@ class AgyRunner:
             exit_code = await proc.wait()
             stderr_text = await stderr_task
         finally:
-            self._active_procs.pop(channel_id, None)
             if not stderr_task.done():
                 stderr_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await stderr_task
 
-        cancelled = channel_id in self._cancelled_channels
-        self._cancelled_channels.discard(channel_id)
-
         response_text = (final_text if final_text is not None else accumulated).strip()
-        if exit_code != 0 and not cancelled and not error_msg:
+        if exit_code != 0 and not error_msg:
             error_msg = stderr_text or f"agy exited with code {exit_code}"
 
         return AgyRunResult(
@@ -239,7 +234,6 @@ class AgyRunner:
             duration_seconds=duration_seconds,
             exit_code=exit_code,
             error=error_msg,
-            cancelled=cancelled,
             usage=last_usage,
             context_tokens=last_context_tokens,
         )
