@@ -133,6 +133,7 @@ class AntigravityBot(discord.Client):
         self.config = config
         self.state_store = StateStore(config.state_file)
         self.runner = AgyRunner(config.agy_bin)
+        self._turns = self.runner.turns
         self._pending_memory_reload: set[int] = set()
         self.tree = app_commands.CommandTree(self)
         self._register_slash_commands()
@@ -254,12 +255,19 @@ class AntigravityBot(discord.Client):
         return "🛑 Task dihentikan." if stopped else "ℹ️ Tidak ada task yang sedang berjalan."
 
     async def _cmd_compact(self, channel_id: int, focus: str | None = None) -> str:
+        if self.runner.is_running(channel_id):
+            return "⏳ Tunggu task aktif selesai dulu (atau `/stop`) sebelum `/compact`."
+        with self._turns.reserve(channel_id):
+            try:
+                return await self._compact_session(channel_id, focus)
+            except (OSError, ValueError) as exc:
+                return f"❌ Compact gagal. Sesi lama tetap aktif.\n{exc}"
+
+    async def _compact_session(self, channel_id: int, focus: str | None) -> str:
         ch = self.state_store.get(channel_id)
         old_conv_id = ch.conversation_id
         if not old_conv_id:
             return "ℹ️ Belum ada sesi aktif di channel ini untuk di-compact."
-        if self.runner.is_running(channel_id):
-            return "⏳ Tunggu task aktif selesai dulu (atau `/stop`) sebelum `/compact`."
 
         workdir = Path(ch.workdir) if ch.workdir else self.config.default_workdir
         mode = ch.mode or self.config.default_mode
@@ -288,19 +296,13 @@ class AntigravityBot(discord.Client):
             timeout_seconds=self.config.timeout_seconds,
             extra_dirs=hermes_extra_dirs(self.config),
         )
-        if summary_res.error or not summary_res.response:
-            err = summary_res.error or "ringkasan kosong"
+        if summary_res.cancelled:
+            return "🛑 Compact dibatalkan."
+        if summary_res.error or summary_res.exit_code or not summary_res.response.strip():
+            err = summary_res.error or (
+                f"exit {summary_res.exit_code}" if summary_res.exit_code else "ringkasan kosong"
+            )
             return f"❌ Gagal melakukan compact sesi `{old_conv_id}`: `{err}`"
-
-        self.state_store.update(
-            channel_id,
-            conversation_id=None,
-            last_context_tokens=None,
-            last_input_tokens=None,
-            last_cache_read_tokens=None,
-            last_output_tokens=None,
-        )
-        self._pending_memory_reload.discard(channel_id)
 
         handoff_parts: list[str] = []
         hermes_block = build_hermes_context_block(self.config)
@@ -324,19 +326,26 @@ class AntigravityBot(discord.Client):
             timeout_seconds=self.config.timeout_seconds,
             extra_dirs=hermes_extra_dirs(self.config),
         )
-        update_kwargs: dict[str, object] = {}
-        if fresh_res.conversation_id:
-            update_kwargs["conversation_id"] = fresh_res.conversation_id
-        if fresh_res.context_tokens is not None:
-            update_kwargs["last_context_tokens"] = fresh_res.context_tokens
-        if fresh_res.usage:
-            update_kwargs["last_input_tokens"] = fresh_res.usage.get("input_tokens")
-            update_kwargs["last_cache_read_tokens"] = fresh_res.usage.get("cache_read_tokens")
-            update_kwargs["last_output_tokens"] = fresh_res.usage.get("output_tokens")
-        if update_kwargs:
-            self.state_store.update(channel_id, **update_kwargs)  # type: ignore[arg-type]
+        if fresh_res.cancelled:
+            return "🛑 Compact dibatalkan."
+        new_cid = (fresh_res.conversation_id or "").strip()
+        if fresh_res.error or fresh_res.exit_code or not new_cid or new_cid == old_conv_id:
+            err = fresh_res.error or (
+                f"exit {fresh_res.exit_code}" if fresh_res.exit_code else "ID sesi baru tidak valid"
+            )
+            return f"❌ Compact gagal. Sesi `{old_conv_id}` tetap aktif.\n{err}"
 
-        new_cid = fresh_res.conversation_id or "(pending)"
+        usage = fresh_res.usage or {}
+        self.state_store.update(
+            channel_id,
+            conversation_id=new_cid,
+            last_context_tokens=fresh_res.context_tokens,
+            last_input_tokens=usage.get("input_tokens"),
+            last_cache_read_tokens=usage.get("cache_read_tokens"),
+            last_output_tokens=usage.get("output_tokens"),
+        )
+        self._pending_memory_reload.discard(channel_id)
+
         new_ctx = fresh_res.context_tokens
         ctx_msg = ""
         if old_ctx is not None and new_ctx is not None:
@@ -450,6 +459,8 @@ class AntigravityBot(discord.Client):
             timeout_seconds=self.config.timeout_seconds,
             extra_dirs=hermes_extra_dirs(self.config),
         )
+        if res.cancelled:
+            return f"{summary}\n\n🛑 Audit LLM dibatalkan."
         if res.error:
             return f"{summary}\n\n❌ Audit LLM gagal: `{res.error}`"
         return f"{summary}\n\n**Rekomendasi Audit:**\n{res.response}"
@@ -520,6 +531,8 @@ class AntigravityBot(discord.Client):
         return f"✅ Workdir channel diset ke `{target}`."
 
     async def _cmd_resume(self, channel_id: int, conv_id: str | None) -> str:
+        if self.runner.is_running(channel_id):
+            return "⏳ Tunggu task selesai atau gunakan `/stop` sebelum `/resume`."
         if not conv_id or not conv_id.strip():
             return "❌ Masukkan conversation ID. Contoh: `!resume <conversation_id>`"
         self.state_store.update(
@@ -753,7 +766,11 @@ class AntigravityBot(discord.Client):
             )
             return
 
-        ch_state = self.state_store.get(channel_id)
+        with self._turns.reserve(channel_id):
+            await self._run_message(message, content)
+
+    async def _run_message(self, message: discord.Message, content: str) -> None:
+        ch_state = self.state_store.get(message.channel.id)
         workdir = Path(ch_state.workdir) if ch_state.workdir else self.config.default_workdir
         prompt = await self._build_prompt_with_attachments(message, content, workdir)
         context_parts: list[str] = []
@@ -966,6 +983,10 @@ class AntigravityBot(discord.Client):
                 on_progress=on_progress,
             )
 
+        if result.cancelled:
+            body = result.response or "*(task dihentikan oleh user)*"
+            await self._deliver_final_response(placeholder, channel, f"{body}\n\n🛑 *Dibatalkan.*", [])
+            return
         self._pending_memory_reload.discard(channel_id)
         update_kwargs: dict[str, object] = {}
         if result.conversation_id:
@@ -980,10 +1001,7 @@ class AntigravityBot(discord.Client):
             self.state_store.update(channel_id, **update_kwargs)  # type: ignore[arg-type]
 
         media_paths: list[Path] = []
-        if result.cancelled:
-            body = result.response or "*(task dihentikan oleh user)*"
-            final_text = f"{body}\n\n🛑 *Dibatalkan.*"
-        elif result.error:
+        if result.error:
             prefix = f"{result.response}\n\n" if result.response else ""
             final_text = f"{prefix}❌ **Error:** {result.error}"
         else:

@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from gateway_common.history import recent_lines
+
 DISCORD_MAX_LEN = 1950
 DISCORD_MAX_ATTACHMENTS = 10
 CHANNEL_MENTION_RE = re.compile(r"<#(\d+)>")
@@ -203,19 +205,7 @@ def format_referenced_channel_block(
     if not messages:
         return f"{header}\n*(tidak ada riwayat pesan teks)*"
 
-    lines: list[str] = []
-    total = 0
-    for author, body in messages:
-        clean_body = " ".join(body.split())
-        if len(clean_body) > 500:
-            clean_body = clean_body[:500] + "…"
-        entry = f"- **{author}**: {clean_body}"
-        if total + len(entry) + 1 > max_chars:
-            lines.append("- *(pesan lebih lama dipotong)*")
-            break
-        lines.append(entry)
-        total += len(entry) + 1
-
+    lines = recent_lines(messages, max_chars, 500, single_line=True)
     return f"{header}\n" + "\n".join(lines)
 
 
@@ -228,18 +218,7 @@ def format_channel_backfill_block(
     if not messages:
         return ""
     header = f"[Recent messages in #{channel_name} before this mention (context only)]"
-    lines: list[str] = []
-    total = 0
-    for author, body in messages:
-        clean_body = " ".join(body.split())
-        if len(clean_body) > 400:
-            clean_body = clean_body[:400] + "…"
-        entry = f"- **{author}**: {clean_body}"
-        if total + len(entry) + 1 > max_chars:
-            lines.append("- *(pesan lebih lama dipotong)*")
-            break
-        lines.append(entry)
-        total += len(entry) + 1
+    lines = recent_lines(messages, max_chars, 400, single_line=True)
     return f"{header}\n" + "\n".join(lines) + "\n[End recent channel context]"
 
 

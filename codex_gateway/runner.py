@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from codex_gateway.formatting import parse_codex_event
+from gateway_common.turns import ChannelTurns, terminate
 
 ProgressCallback = Callable[[str, str], Awaitable[None]]
 
@@ -106,25 +107,13 @@ class CodexRunner:
 
     def __init__(self, codex_bin: str = "codex") -> None:
         self.codex_bin = codex_bin
-        self._active_procs: dict[int, asyncio.subprocess.Process] = {}
-        self._cancelled_channels: set[int] = set()
+        self.turns = ChannelTurns()
 
     def is_running(self, channel_id: int) -> bool:
-        proc = self._active_procs.get(channel_id)
-        return proc is not None and proc.returncode is None
+        return self.turns.busy(channel_id)
 
     async def stop(self, channel_id: int) -> bool:
-        proc = self._active_procs.get(channel_id)
-        if proc is None or proc.returncode is not None:
-            return False
-        self._cancelled_channels.add(channel_id)
-        proc.terminate()
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=3.0)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-        return True
+        return await self.turns.stop(channel_id)
 
     async def run_prompt(
         self,
@@ -158,23 +147,37 @@ class CodexRunner:
         )
 
         started_at = time.monotonic()
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=str(workdir),
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            limit=4 * 1024 * 1024,
-        )
-        self._active_procs[channel_id] = proc
-        self._cancelled_channels.discard(channel_id)
+        with self.turns.reserve(channel_id) as turn:
+            try:
+                async with turn.spawn(cmd, workdir, stdin=asyncio.subprocess.DEVNULL) as proc:
+                    if proc is None:
+                        return CodexRunResult(response="", thread_id=thread_id, cancelled=True)
+                    result = await self._read_output(proc, thread_id, on_progress, timeout_seconds, started_at)
+            except (OSError, ValueError) as exc:
+                return CodexRunResult(
+                    response="", thread_id=thread_id, error=str(exc), exit_code=1,
+                    cancelled=turn.cancelled,
+                )
+            result.cancelled = turn.cancelled
+            if result.cancelled:
+                result.error = None
+            return result
 
+    async def _read_output(
+        self,
+        proc: asyncio.subprocess.Process,
+        thread_id: str | None,
+        on_progress: ProgressCallback | None,
+        timeout_seconds: int,
+        started_at: float,
+    ) -> CodexRunResult:
         commentary_parts: list[str] = []
         activity_lines: list[str] = []
         final_answer: str | None = None
         last_agent_text: str | None = None
         observed_thread_id = thread_id
         error_msg: str | None = None
+        pending_error: str | None = None
         last_usage: dict[str, int] | None = None
         last_context_tokens: int | None = None
 
@@ -188,7 +191,7 @@ class CodexRunner:
 
         async def _consume_stdout() -> None:
             nonlocal observed_thread_id, final_answer, last_agent_text, error_msg
-            nonlocal last_usage, last_context_tokens
+            nonlocal last_usage, last_context_tokens, pending_error
             assert proc.stdout is not None
             while True:
                 raw_line = await proc.stdout.readline()
@@ -231,11 +234,15 @@ class CodexRunner:
                             preview_sections.append("\n\n".join(commentary_parts))
                         await on_progress("\n\n".join(preview_sections), "⏳ Analyzing output...")
                 elif ev.event_type == "turn.completed":
+                    # The CLI can emit recoverable connection errors before succeeding.
+                    pending_error = None
                     if ev.usage:
                         last_usage = ev.usage
                         last_context_tokens = ev.usage.get("input_tokens")
-                elif ev.event_type in ("turn.failed", "error"):
+                elif ev.event_type == "turn.failed":
                     error_msg = ev.error_message or "Unknown Codex error"
+                elif ev.event_type == "error":
+                    pending_error = ev.error_message or "Unknown Codex error"
 
         try:
             if timeout_seconds > 0:
@@ -245,28 +252,21 @@ class CodexRunner:
             exit_code = await proc.wait()
             stderr_text = await stderr_task
         except asyncio.TimeoutError:
-            proc.terminate()
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
-            if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
+            await terminate(proc)
             exit_code = proc.returncode or 124
             stderr_text = await stderr_task
             error_msg = f"Codex timed out after {timeout_seconds}s"
         finally:
-            self._active_procs.pop(channel_id, None)
             if not stderr_task.done():
                 stderr_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await stderr_task
 
         duration_seconds = time.monotonic() - started_at
-        cancelled = channel_id in self._cancelled_channels
-        self._cancelled_channels.discard(channel_id)
 
         response_text = (final_answer or last_agent_text or "\n\n".join(commentary_parts)).strip()
-        if exit_code != 0 and not cancelled and not error_msg:
+        error_msg = error_msg or pending_error
+        if exit_code != 0 and not error_msg:
             error_msg = stderr_text or f"codex exited with code {exit_code}"
 
         return CodexRunResult(
@@ -275,7 +275,6 @@ class CodexRunner:
             duration_seconds=duration_seconds,
             exit_code=exit_code,
             error=error_msg,
-            cancelled=cancelled,
             usage=last_usage,
             context_tokens=_read_thread_context_tokens(observed_thread_id) or last_context_tokens,
         )

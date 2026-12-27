@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import time
 from pathlib import Path
-from typing import Awaitable, Callable
 
 import discord
 from discord import app_commands
@@ -31,7 +30,7 @@ from codex_gateway.formatting import (
     split_message,
     strip_bot_mention,
 )
-from codex_gateway.runner import CodexRunner
+from codex_gateway.runner import CodexRunner, CodexRunResult
 
 _IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 
@@ -121,6 +120,7 @@ class CodexBot(discord.Client):
         self.config = config
         self.state_store = StateStore(config.state_file)
         self.runner = CodexRunner(config.codex_bin)
+        self._turns = self.runner.turns
         self.tree = app_commands.CommandTree(self)
         self._register_slash_commands()
 
@@ -159,13 +159,16 @@ class CodexBot(discord.Client):
         st = self.state_store.get(channel_id)
         return st.effort if st.effort is not None else self.config.default_effort
 
-    async def _send_chunks(
-        self,
-        send_fn: Callable[[str], Awaitable[discord.Message]],
-        text: str,
-    ) -> None:
-        for chunk in split_message(text):
-            await send_fn(chunk)
+    async def _new_session(self, cid: int) -> None:
+        if self.runner.is_running(cid):
+            await self.runner.stop(cid)
+        self.state_store.update(cid, thread_id=None, last_usage=None, last_context_tokens=None)
+
+    def _resume_session(self, cid: int, thread_id: str) -> str:
+        if self.runner.is_running(cid):
+            return "⏳ Tunggu Codex selesai atau gunakan `/stop` sebelum `/resume`."
+        self.state_store.update(cid, thread_id=thread_id, last_usage=None, last_context_tokens=None)
+        return f"🔗 Channel di-bind ke thread `{thread_id}`."
 
     def _register_slash_commands(self) -> None:
         @self.tree.command(name="new", description="Mulai sesi Codex baru di channel ini")
@@ -175,7 +178,7 @@ class CodexBot(discord.Client):
                 return
             assert interaction.channel is not None
             cid = interaction.channel.id
-            self.state_store.update(cid, thread_id=None, last_usage=None, last_context_tokens=None)
+            await self._new_session(cid)
             await interaction.response.send_message("🆕 Sesi Codex di-reset. Pesan berikutnya mulai thread baru.")
 
         @self.tree.command(name="stop", description="Hentikan proses Codex yang sedang berjalan")
@@ -296,8 +299,7 @@ class CodexBot(discord.Client):
                 return
             assert interaction.channel is not None
             cleaned = thread_id.strip()
-            self.state_store.update(interaction.channel.id, thread_id=cleaned)
-            await interaction.response.send_message(f"🔗 Channel di-bind ke thread `{cleaned}`.")
+            await interaction.response.send_message(self._resume_session(interaction.channel.id, cleaned))
 
         @self.tree.command(name="usage", description="Cek sisa limit 5-jam & mingguan Codex")
         async def slash_usage(interaction: discord.Interaction) -> None:
@@ -377,7 +379,7 @@ class CodexBot(discord.Client):
         cid = message.channel.id
 
         if cmd == "new":
-            self.state_store.update(cid, thread_id=None, last_usage=None, last_context_tokens=None)
+            await self._new_session(cid)
             await message.reply("🆕 Sesi Codex di-reset. Pesan berikutnya mulai thread baru.")
             return True
         if cmd == "stop":
@@ -439,8 +441,7 @@ class CodexBot(discord.Client):
             if not arg:
                 await message.reply("❌ Pakai: `!resume <thread_id>`")
             else:
-                self.state_store.update(cid, thread_id=arg)
-                await message.reply(f"🔗 Channel di-bind ke thread `{arg}`.")
+                await message.reply(self._resume_session(cid, arg))
             return True
         return False
 
@@ -558,6 +559,11 @@ class CodexBot(discord.Client):
             await message.reply("⏳ Codex masih jalan di channel ini. Kirim `!stop` kalau mau batalin.")
             return
 
+        with self._turns.reserve(cid):
+            await self._run_message(message, content, self_mentioned and not is_dm)
+
+    async def _run_message(self, message: discord.Message, content: str, backfill_needed: bool) -> None:
+        cid = message.channel.id
         workdir = self._effective_workdir(cid)
         images, other_files = await self._download_attachments(message, workdir)
 
@@ -568,7 +574,7 @@ class CodexBot(discord.Client):
             if hermes_ctx:
                 prompt_parts.append(hermes_ctx)
 
-        if self_mentioned and not is_dm:
+        if backfill_needed:
             backfill = await self._collect_backfill(message)
             if backfill:
                 prompt_parts.append(backfill)
@@ -603,22 +609,29 @@ class CodexBot(discord.Client):
                 except discord.DiscordException:
                     pass
 
-        async with channel.typing():
-            result = await self.runner.run_prompt(
-                cid,
-                full_prompt,
-                workdir=workdir,
-                thread_id=st.thread_id,
-                sandbox=self._effective_sandbox(cid),
-                approval_policy=self.config.default_approval_policy,
-                model=self._effective_model(cid),
-                effort=self._effective_effort(cid),
-                skip_git_check=self.config.skip_git_check,
-                timeout_seconds=self.config.timeout_seconds,
-                images=images,
-                extra_dirs=hermes_extra_dirs(self.config),
-                on_progress=_on_progress,
-            )
+        try:
+            async with message.channel.typing():
+                result = await self.runner.run_prompt(
+                    cid,
+                    full_prompt,
+                    workdir=workdir,
+                    thread_id=st.thread_id,
+                    sandbox=self._effective_sandbox(cid),
+                    approval_policy=self.config.default_approval_policy,
+                    model=self._effective_model(cid),
+                    effort=self._effective_effort(cid),
+                    skip_git_check=self.config.skip_git_check,
+                    timeout_seconds=self.config.timeout_seconds,
+                    images=images,
+                    extra_dirs=hermes_extra_dirs(self.config),
+                    on_progress=_on_progress,
+                )
+        except (OSError, ValueError, discord.DiscordException) as exc:
+            result = CodexRunResult(response="", error=str(exc), exit_code=1)
+
+        if result.cancelled:
+            await self._finish_message(message, status_msg, "🛑 Dibatalkan.")
+            return
 
         self.state_store.update(
             cid,
@@ -629,19 +642,12 @@ class CodexBot(discord.Client):
             ),
         )
 
-        if result.cancelled:
-            await status_msg.edit(content="🛑 Dibatalkan.")
-            return
-
-        if result.error and not result.response:
-            await self._send_chunks(
-                lambda c: message.channel.send(c),
-                f"❌ Codex error:\n```\n{result.error[:1500]}\n```",
-            )
-            try:
-                await status_msg.delete()
-            except discord.DiscordException:
-                pass
+        if result.error or result.exit_code:
+            error = result.error or f"Codex berhenti dengan kode {result.exit_code}"
+            text = f"❌ **Codex gagal**\n{error}"
+            if result.response:
+                text += f"\n\n**Hasil sementara**\n{result.response}"
+            await self._finish_message(message, status_msg, text)
             return
 
         cleaned_text, media_paths, media_warnings = extract_media_attachments(
@@ -660,7 +666,15 @@ class CodexBot(discord.Client):
                 "Pakai `/new` kalau mau mulai sesi bersih.*"
             )
 
-        chunks = split_message(cleaned_text or "*(empty response)*")
+        await self._finish_message(message, status_msg, cleaned_text)
+        if media_paths:
+            files = [discord.File(str(p)) for p in media_paths]
+            await message.channel.send(files=files)
+
+    async def _finish_message(
+        self, message: discord.Message, status_msg: discord.Message, text: str
+    ) -> None:
+        chunks = split_message(text)
         try:
             await status_msg.edit(content=chunks[0])
         except discord.DiscordException:
@@ -668,7 +682,3 @@ class CodexBot(discord.Client):
 
         for extra_chunk in chunks[1:]:
             await message.channel.send(extra_chunk)
-
-        if media_paths:
-            files = [discord.File(str(p)) for p in media_paths]
-            await message.channel.send(files=files)

@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any
 
-from dotenv import load_dotenv
+from gateway_common.launch import settings
+from gateway_common.state import read_channels, state_path
 
 VALID_MODES = ("auto", "accept-edits", "plan")
 VALID_MEMORY_MODES = ("off", "readonly", "readwrite")
@@ -51,7 +51,7 @@ class GatewayConfig:
     sandbox: bool = False
     skip_permissions: bool = False
     timeout_seconds: int = 0
-    state_file: Path = Path("state.json")
+    state_file: Path = Path("state.agy.json")
     stream_edit_interval: float = 1.2
     hermes_memory_mode: str = "readonly"
     hermes_soul_file: Path | None = None
@@ -144,61 +144,58 @@ PLACEHOLDER_USER_ID = 123456789012345678
 
 def load_config(env_path: Path | None = None) -> GatewayConfig:
     """Load and validate GatewayConfig from .env and process environment."""
-    if env_path is not None:
-        load_dotenv(dotenv_path=env_path, override=True)
-    else:
-        load_dotenv(override=False)
+    env = settings("agy", env_path)
 
-    token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
+    token = env.get("DISCORD_BOT_TOKEN", "").strip()
     if not token or token.lower() in PLACEHOLDER_BOT_TOKENS:
         raise ValueError(
             "DISCORD_BOT_TOKEN is missing or still set to the example placeholder. "
-            "Run `python gateway.py setup` first."
+            "Run `python gateway.py --agent agy setup` first."
         )
 
-    allowed_users = _parse_int_set(os.getenv("DISCORD_ALLOWED_USER_IDS", ""))
+    allowed_users = _parse_int_set(env.get("DISCORD_ALLOWED_USER_IDS", ""))
     if not allowed_users or allowed_users == {PLACEHOLDER_USER_ID}:
         raise ValueError(
             "DISCORD_ALLOWED_USER_IDS must contain at least one real Discord user ID "
-            "(not the example placeholder). Run `python gateway.py setup` first."
+            "(not the example placeholder). Run `python gateway.py --agent agy setup` first."
         )
 
-    channel_ids = _parse_int_set(os.getenv("DISCORD_CHANNEL_IDS", ""))
-    allow_dm = _parse_bool(os.getenv("DISCORD_ALLOW_DM"), default=True)
+    channel_ids = _parse_int_set(env.get("DISCORD_CHANNEL_IDS", ""))
+    allow_dm = _parse_bool(env.get("DISCORD_ALLOW_DM"), default=True)
 
-    guild_raw = os.getenv("DISCORD_GUILD_ID", "").strip()
+    guild_raw = env.get("DISCORD_GUILD_ID", "").strip()
     guild_id = int(guild_raw) if guild_raw else None
 
-    require_mention = _parse_bool(os.getenv("DISCORD_REQUIRE_MENTION"), default=False)
-    free_response_guild_ids = _parse_int_set(os.getenv("DISCORD_FREE_RESPONSE_GUILD_IDS", ""))
-    free_response_channel_ids = _parse_int_set(os.getenv("DISCORD_FREE_RESPONSE_CHANNEL_IDS", ""))
+    require_mention = _parse_bool(env.get("DISCORD_REQUIRE_MENTION"), default=False)
+    free_response_guild_ids = _parse_int_set(env.get("DISCORD_FREE_RESPONSE_GUILD_IDS", ""))
+    free_response_channel_ids = _parse_int_set(env.get("DISCORD_FREE_RESPONSE_CHANNEL_IDS", ""))
     ignore_other_bot_mentions = _parse_bool(
-        os.getenv("DISCORD_IGNORE_OTHER_BOT_MENTIONS"), default=True
+        env.get("DISCORD_IGNORE_OTHER_BOT_MENTIONS"), default=True
     )
     mention_backfill_limit = max(
-        0, int(os.getenv("DISCORD_MENTION_BACKFILL_LIMIT", "15").strip() or "15")
+        0, int(env.get("DISCORD_MENTION_BACKFILL_LIMIT", "15").strip() or "15")
     )
 
-    mode = os.getenv("AGY_MODE", "auto").strip() or "auto"
+    mode = env.get("AGY_MODE", "auto").strip() or "auto"
     if mode not in VALID_MODES:
         raise ValueError(f"AGY_MODE must be one of {VALID_MODES}, got {mode!r}")
 
-    workdir = Path(os.getenv("AGY_WORKDIR", str(Path.cwd()))).expanduser().resolve()
-    model = os.getenv("AGY_MODEL", "").strip() or None
-    aux_env = os.getenv("AGY_AUX_MODEL")
+    workdir = Path(env.get("AGY_WORKDIR", str(Path.cwd()))).expanduser().resolve()
+    model = env.get("AGY_MODEL", "").strip() or None
+    aux_env = env.get("AGY_AUX_MODEL")
     auxiliary_model = (
         (aux_env.strip() or None) if aux_env is not None else "gemini-4-hydrogen-low"
     )
-    state_file = Path(os.getenv("GATEWAY_STATE_FILE", "state.json")).expanduser()
+    state_file = state_path("agy", env.get("GATEWAY_STATE_FILE"), env_path)
 
-    memory_mode = os.getenv("HERMES_MEMORY_MODE", "readonly").strip().lower() or "readonly"
+    memory_mode = env.get("HERMES_MEMORY_MODE", "readonly").strip().lower() or "readonly"
     if memory_mode not in VALID_MEMORY_MODES:
         raise ValueError(
             f"HERMES_MEMORY_MODE must be one of {VALID_MEMORY_MODES}, got {memory_mode!r}"
         )
 
     def _opt_path(env_key: str) -> Path | None:
-        raw = os.getenv(env_key, "").strip()
+        raw = env.get(env_key, "").strip()
         return Path(raw).expanduser() if raw else None
 
     default_agy_db = Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
@@ -225,16 +222,16 @@ def load_config(env_path: Path | None = None) -> GatewayConfig:
         free_response_channel_ids=free_response_channel_ids,
         ignore_other_bot_mentions=ignore_other_bot_mentions,
         mention_backfill_limit=mention_backfill_limit,
-        agy_bin=os.getenv("AGY_BIN", "agy").strip() or "agy",
+        agy_bin=env.get("AGY_BIN", "agy").strip() or "agy",
         default_workdir=workdir,
         default_mode=mode,
         default_model=model,
         auxiliary_model=auxiliary_model,
-        sandbox=_parse_bool(os.getenv("AGY_SANDBOX"), default=False),
-        skip_permissions=_parse_bool(os.getenv("AGY_SKIP_PERMISSIONS"), default=False),
-        timeout_seconds=int(os.getenv("AGY_TIMEOUT_SECONDS", "0").strip() or "0"),
+        sandbox=_parse_bool(env.get("AGY_SANDBOX"), default=False),
+        skip_permissions=_parse_bool(env.get("AGY_SKIP_PERMISSIONS"), default=False),
+        timeout_seconds=int(env.get("AGY_TIMEOUT_SECONDS", "0").strip() or "0"),
         state_file=state_file,
-        stream_edit_interval=max(0.5, float(os.getenv("STREAM_EDIT_INTERVAL_SECONDS", "1.2"))),
+        stream_edit_interval=max(0.5, float(env.get("STREAM_EDIT_INTERVAL_SECONDS", "1.2"))),
         hermes_memory_mode=memory_mode,
         hermes_soul_file=_opt_path("HERMES_SOUL_FILE"),
         hermes_memory_file=_opt_path("HERMES_MEMORY_FILE"),
@@ -243,10 +240,10 @@ def load_config(env_path: Path | None = None) -> GatewayConfig:
         agy_conversations_db=agy_db,
         hermes_state_db=hermes_state_db,
         cross_channel_history_limit=max(
-            1, int(os.getenv("CROSS_CHANNEL_HISTORY_LIMIT", "15").strip() or "15")
+            1, int(env.get("CROSS_CHANNEL_HISTORY_LIMIT", "15").strip() or "15")
         ),
         context_warn_threshold=max(
-            0, int(os.getenv("CONTEXT_WARN_THRESHOLD", "150000").strip() or "150000")
+            0, int(env.get("CONTEXT_WARN_THRESHOLD", "150000").strip() or "150000")
         ),
     )
 
@@ -325,35 +322,29 @@ class StateStore:
     """JSON-backed persistence for per-channel conversation and override state."""
 
     def __init__(self, path: Path) -> None:
-        self.path = path
+        self.path = state_path("agy", path)
         self._channels: dict[str, ChannelState] = {}
         self._load()
 
     def _load(self) -> None:
-        if not self.path.exists():
-            return
-        try:
-            raw: dict[str, Any] = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return
-        channels = raw.get("channels", {})
-        if isinstance(channels, dict):
-            for key, val in channels.items():
-                if isinstance(val, dict):
-                    self._channels[str(key)] = ChannelState(
-                        conversation_id=val.get("conversation_id"),
-                        model=val.get("model"),
-                        mode=val.get("mode"),
-                        workdir=val.get("workdir"),
-                        last_context_tokens=val.get("last_context_tokens"),
-                        last_input_tokens=val.get("last_input_tokens"),
-                        last_cache_read_tokens=val.get("last_cache_read_tokens"),
-                        last_output_tokens=val.get("last_output_tokens"),
-                    )
+        channels, migrate = read_channels(self.path, "agy")
+        for key, val in channels.items():
+            self._channels[str(key)] = ChannelState(
+                conversation_id=val.get("conversation_id"),
+                model=val.get("model"),
+                mode=val.get("mode"),
+                workdir=val.get("workdir"),
+                last_context_tokens=val.get("last_context_tokens"),
+                last_input_tokens=val.get("last_input_tokens"),
+                last_cache_read_tokens=val.get("last_cache_read_tokens"),
+                last_output_tokens=val.get("last_output_tokens"),
+            )
+        if migrate and channels:
+            self._save(self._channels)
 
-    def _save(self) -> None:
+    def _save(self, channels: dict[str, ChannelState]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"channels": {k: asdict(v) for k, v in self._channels.items()}}
+        payload = {"channels": {k: asdict(v) for k, v in channels.items()}}
         tmp_path = self.path.with_suffix(self.path.suffix + ".tmp")
         tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         os.replace(tmp_path, self.path)
@@ -379,7 +370,8 @@ class StateStore:
         last_output_tokens: int | None | object = ...,
     ) -> ChannelState:
         """Update specific fields of a channel's state and persist to disk."""
-        state = self.get(channel_id)
+        # An unsuccessful compact must leave both disk and memory on the old session.
+        state = replace(self.get(channel_id))
         if conversation_id is not ...:
             state.conversation_id = conversation_id  # type: ignore[assignment]
         if model is not ...:
@@ -396,5 +388,7 @@ class StateStore:
             state.last_cache_read_tokens = last_cache_read_tokens  # type: ignore[assignment]
         if last_output_tokens is not ...:
             state.last_output_tokens = last_output_tokens  # type: ignore[assignment]
-        self._save()
+        channels = {**self._channels, str(channel_id): state}
+        self._save(channels)
+        self._channels = channels
         return state

@@ -9,6 +9,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from gateway_common.history import recent_lines
+
 DISCORD_MAX_LEN = 1950
 DISCORD_MAX_ATTACHMENTS = 10
 CHANNEL_MENTION_RE = re.compile(r"<#(\d+)>")
@@ -196,18 +198,7 @@ def format_referenced_channel_block(
     if not messages:
         return f"{header}\n*(tidak ada riwayat pesan teks)*"
 
-    lines: list[str] = []
-    total = 0
-    for author, body in messages:
-        snippet = body.strip()
-        if len(snippet) > 600:
-            snippet = snippet[:599] + "…"
-        entry = f"- **{author}**: {snippet}"
-        if total + len(entry) > max_chars and lines:
-            break
-        lines.append(entry)
-        total += len(entry)
-
+    lines = recent_lines(messages, max_chars, 600)
     return f"{header}\n" + "\n".join(lines)
 
 
@@ -309,28 +300,13 @@ def format_channel_backfill_block(
 
     sections: list[str] = []
 
-    if messages:
-        # Keep the newest messages within budget, then restore chronological order.
-        kept_rev: list[str] = []
-        total = 0
-        for author, body in reversed(messages):
-            snippet = body.strip()
-            if not snippet:
-                continue
-            if len(snippet) > 900:
-                snippet = snippet[:899] + "…"
-            entry = f"- **{author}**: {snippet}"
-            if total + len(entry) > max_chars and kept_rev:
-                break
-            kept_rev.append(entry)
-            total += len(entry)
-        if kept_rev:
-            kept_rev.reverse()
-            sections.append(
-                f"[Recent Channel Context in #{channel_name} Since Your Last Reply]\n"
-                + "\n".join(kept_rev)
-                + "\n[End Recent Channel Context]"
-            )
+    lines = recent_lines(messages, max_chars, 900)
+    if lines:
+        sections.append(
+            f"[Recent Channel Context in #{channel_name} Since Your Last Reply]\n"
+            + "\n".join(lines)
+            + "\n[End Recent Channel Context]"
+        )
 
     if replied_message is not None:
         r_author, r_body = replied_message

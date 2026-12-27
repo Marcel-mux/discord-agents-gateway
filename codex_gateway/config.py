@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from dotenv import load_dotenv
+from gateway_common.launch import settings
+from gateway_common.state import read_channels, state_path
 
 VALID_SANDBOX_MODES = ("read-only", "workspace-write", "danger-full-access")
 VALID_EFFORT_LEVELS = ("low", "medium", "high", "xhigh")
@@ -95,7 +95,7 @@ class GatewayConfig:
     skip_git_check: bool = True
     timeout_seconds: int = 0
 
-    state_file: Path = Path("state.json")
+    state_file: Path = Path("state.codex.json")
     stream_edit_interval: float = 1.2
     cross_channel_history_limit: int = 15
     context_warn_threshold: int = 150_000
@@ -183,67 +183,64 @@ PLACEHOLDER_USER_ID = 123456789012345678
 
 def load_config(env_path: Path | None = None) -> GatewayConfig:
     """Load and validate GatewayConfig from .env and process environment."""
-    if env_path is not None:
-        load_dotenv(dotenv_path=env_path, override=True)
-    else:
-        load_dotenv(override=False)
+    env = settings("codex", env_path)
 
-    token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
+    token = env.get("DISCORD_BOT_TOKEN", "").strip()
     if not token or token.lower() in PLACEHOLDER_BOT_TOKENS:
         raise ValueError(
             "DISCORD_BOT_TOKEN is missing or still set to the example placeholder. "
-            "Run `python gateway.py setup` first."
+            "Run `python gateway.py --agent codex setup` first."
         )
 
-    allowed_users = _parse_int_set(os.getenv("DISCORD_ALLOWED_USER_IDS", ""))
+    allowed_users = _parse_int_set(env.get("DISCORD_ALLOWED_USER_IDS", ""))
     if not allowed_users or allowed_users == {PLACEHOLDER_USER_ID}:
         raise ValueError(
             "DISCORD_ALLOWED_USER_IDS must contain at least one real Discord user ID. "
-            "Run `python gateway.py setup` first."
+            "Run `python gateway.py --agent codex setup` first."
         )
 
-    channel_ids = _parse_int_set(os.getenv("DISCORD_CHANNEL_IDS", ""))
-    allow_dm = _parse_bool(os.getenv("DISCORD_ALLOW_DM"), default=True)
+    channel_ids = _parse_int_set(env.get("DISCORD_CHANNEL_IDS", ""))
+    allow_dm = _parse_bool(env.get("DISCORD_ALLOW_DM"), default=True)
 
-    guild_raw = os.getenv("DISCORD_GUILD_ID", "").strip()
+    guild_raw = env.get("DISCORD_GUILD_ID", "").strip()
     guild_id = int(guild_raw) if guild_raw else None
 
-    require_mention = _parse_bool(os.getenv("DISCORD_REQUIRE_MENTION"), default=True)
-    free_response_guild_ids = _parse_int_set(os.getenv("DISCORD_FREE_RESPONSE_GUILD_IDS", ""))
-    free_response_channel_ids = _parse_int_set(os.getenv("DISCORD_FREE_RESPONSE_CHANNEL_IDS", ""))
+    require_mention = _parse_bool(env.get("DISCORD_REQUIRE_MENTION"), default=True)
+    free_response_guild_ids = _parse_int_set(env.get("DISCORD_FREE_RESPONSE_GUILD_IDS", ""))
+    free_response_channel_ids = _parse_int_set(env.get("DISCORD_FREE_RESPONSE_CHANNEL_IDS", ""))
     ignore_other_bot_mentions = _parse_bool(
-        os.getenv("DISCORD_IGNORE_OTHER_BOT_MENTIONS"), default=True
+        env.get("DISCORD_IGNORE_OTHER_BOT_MENTIONS"), default=True
     )
     mention_backfill_limit = max(
-        0, int(os.getenv("DISCORD_MENTION_BACKFILL_LIMIT", "15").strip() or "15")
+        0, int(env.get("DISCORD_MENTION_BACKFILL_LIMIT", "15").strip() or "15")
     )
 
-    sandbox = os.getenv("CODEX_SANDBOX", "workspace-write").strip() or "workspace-write"
+    sandbox = env.get("CODEX_SANDBOX", "workspace-write").strip() or "workspace-write"
     if sandbox not in VALID_SANDBOX_MODES:
         raise ValueError(f"CODEX_SANDBOX must be one of {VALID_SANDBOX_MODES}, got {sandbox!r}")
 
-    approval = os.getenv("CODEX_APPROVAL_POLICY", "never").strip() or "never"
+    approval = env.get("CODEX_APPROVAL_POLICY", "never").strip() or "never"
     if approval not in VALID_APPROVAL_POLICIES:
         raise ValueError(
             f"CODEX_APPROVAL_POLICY must be one of {VALID_APPROVAL_POLICIES}, got {approval!r}"
         )
 
-    workdir = Path(os.getenv("CODEX_WORKDIR", str(Path.cwd()))).expanduser().resolve()
-    model = os.getenv("CODEX_MODEL", "").strip() or None
-    effort = os.getenv("CODEX_EFFORT", "").strip() or None
+    workdir = Path(env.get("CODEX_WORKDIR", str(Path.cwd()))).expanduser().resolve()
+    model = env.get("CODEX_MODEL", "").strip() or None
+    effort = env.get("CODEX_EFFORT", "").strip() or None
     if effort and effort not in VALID_EFFORT_LEVELS:
         raise ValueError(f"CODEX_EFFORT must be one of {VALID_EFFORT_LEVELS}, got {effort!r}")
 
-    state_file = Path(os.getenv("GATEWAY_STATE_FILE", "state.json")).expanduser()
+    state_file = state_path("codex", env.get("GATEWAY_STATE_FILE"), env_path)
 
-    memory_mode = os.getenv("HERMES_MEMORY_MODE", "readonly").strip().lower() or "readonly"
+    memory_mode = env.get("HERMES_MEMORY_MODE", "readonly").strip().lower() or "readonly"
     if memory_mode not in VALID_MEMORY_MODES:
         raise ValueError(
             f"HERMES_MEMORY_MODE must be one of {VALID_MEMORY_MODES}, got {memory_mode!r}"
         )
 
     def _opt_path(env_key: str) -> Path | None:
-        raw = os.getenv(env_key, "").strip()
+        raw = env.get(env_key, "").strip()
         return Path(raw).expanduser() if raw else None
 
     return GatewayConfig(
@@ -257,21 +254,21 @@ def load_config(env_path: Path | None = None) -> GatewayConfig:
         free_response_channel_ids=free_response_channel_ids,
         ignore_other_bot_mentions=ignore_other_bot_mentions,
         mention_backfill_limit=mention_backfill_limit,
-        codex_bin=os.getenv("CODEX_BIN", "codex").strip() or "codex",
+        codex_bin=env.get("CODEX_BIN", "codex").strip() or "codex",
         default_workdir=workdir,
         default_sandbox=sandbox,
         default_approval_policy=approval,
         default_model=model,
         default_effort=effort,
-        skip_git_check=_parse_bool(os.getenv("CODEX_SKIP_GIT_CHECK"), default=True),
-        timeout_seconds=int(os.getenv("CODEX_TIMEOUT_SECONDS", "0").strip() or "0"),
+        skip_git_check=_parse_bool(env.get("CODEX_SKIP_GIT_CHECK"), default=True),
+        timeout_seconds=int(env.get("CODEX_TIMEOUT_SECONDS", "0").strip() or "0"),
         state_file=state_file,
-        stream_edit_interval=max(0.5, float(os.getenv("STREAM_EDIT_INTERVAL_SECONDS", "1.2"))),
+        stream_edit_interval=max(0.5, float(env.get("STREAM_EDIT_INTERVAL_SECONDS", "1.2"))),
         cross_channel_history_limit=max(
-            1, int(os.getenv("CROSS_CHANNEL_HISTORY_LIMIT", "15").strip() or "15")
+            1, int(env.get("CROSS_CHANNEL_HISTORY_LIMIT", "15").strip() or "15")
         ),
         context_warn_threshold=max(
-            0, int(os.getenv("CONTEXT_WARN_THRESHOLD", "150000").strip() or "150000")
+            0, int(env.get("CONTEXT_WARN_THRESHOLD", "150000").strip() or "150000")
         ),
         hermes_memory_mode=memory_mode,
         hermes_soul_file=_opt_path("HERMES_SOUL_FILE"),
@@ -355,36 +352,26 @@ class StateStore:
     """JSON-backed persistence for per-channel Codex sessions and settings."""
 
     def __init__(self, path: Path) -> None:
-        self.path = path
+        self.path = state_path("codex", path)
         self._channels: dict[str, ChannelState] = {}
         self.load()
 
     def load(self) -> None:
-        if not self.path.is_file():
-            self._channels = {}
-            return
-        try:
-            raw: dict[str, Any] = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            self._channels = {}
-            return
-        channels_raw = raw.get("channels") if isinstance(raw, dict) else {}
-        if not isinstance(channels_raw, dict):
-            self._channels = {}
-            return
+        channels, migrate = read_channels(self.path, "codex")
         parsed: dict[str, ChannelState] = {}
-        for cid, entry in channels_raw.items():
-            if isinstance(entry, dict):
-                parsed[str(cid)] = ChannelState(
-                    thread_id=entry.get("thread_id"),
-                    model=entry.get("model"),
-                    effort=entry.get("effort"),
-                    sandbox=entry.get("sandbox"),
-                    workdir=entry.get("workdir"),
-                    last_usage=entry.get("last_usage"),
-                    last_context_tokens=entry.get("last_context_tokens"),
-                )
+        for cid, entry in channels.items():
+            parsed[str(cid)] = ChannelState(
+                thread_id=entry.get("thread_id"),
+                model=entry.get("model"),
+                effort=entry.get("effort"),
+                sandbox=entry.get("sandbox"),
+                workdir=entry.get("workdir"),
+                last_usage=entry.get("last_usage"),
+                last_context_tokens=entry.get("last_context_tokens"),
+            )
         self._channels = parsed
+        if migrate and channels:
+            self.save()
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

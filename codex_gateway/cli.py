@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-import argparse
 import getpass
 import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+from dotenv import load_dotenv
+
+from gateway_common.launch import parse_args, start_command, systemd_unit
 
 from codex_gateway.bot import CodexBot
 from codex_gateway.config import (
@@ -36,26 +39,10 @@ def _prompt_bool(label: str, default: bool = False) -> bool:
     return raw in ("y", "yes", "1", "true")
 
 
-def render_systemd_unit(project_dir: Path, python_bin: Path, user: str) -> str:
-    """Return a systemd unit file string for running the Codex Discord gateway."""
-    return (
-        "[Unit]\n"
-        "Description=Codex Discord Gateway\n"
-        "After=network-online.target\n"
-        "Wants=network-online.target\n\n"
-        "[Service]\n"
-        "Type=simple\n"
-        f"User={user}\n"
-        f"WorkingDirectory={project_dir}\n"
-        "Environment=PYTHONUNBUFFERED=1\n"
-        "Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
-        f"EnvironmentFile={project_dir / '.env'}\n"
-        f"ExecStart={python_bin} {project_dir / 'gateway.py'} start\n"
-        "Restart=always\n"
-        "RestartSec=5\n\n"
-        "[Install]\n"
-        "WantedBy=multi-user.target\n"
-    )
+def render_systemd_unit(
+    project_dir: Path, python_bin: Path, user: str, env_path: Path | None = None
+) -> str:
+    return systemd_unit(project_dir, python_bin, user, "codex", env_path)
 
 
 def run_setup(env_path: Path) -> int:
@@ -121,6 +108,7 @@ def run_setup(env_path: Path) -> int:
 
     codex_bin = shutil.which("codex") or "codex"
     env_content = (
+        "GATEWAY_AGENT=codex\n"
         f"DISCORD_BOT_TOKEN={token}\n"
         f"DISCORD_ALLOWED_USER_IDS={allowed_users}\n"
         f"DISCORD_CHANNEL_IDS={channel_ids}\n"
@@ -139,7 +127,7 @@ def run_setup(env_path: Path) -> int:
         f"CODEX_EFFORT={effort}\n"
         "CODEX_SKIP_GIT_CHECK=true\n"
         "CODEX_TIMEOUT_SECONDS=0\n"
-        "GATEWAY_STATE_FILE=state.json\n"
+        "GATEWAY_STATE_FILE=state.codex.json\n"
         "STREAM_EDIT_INTERVAL_SECONDS=1.2\n"
         "CROSS_CHANNEL_HISTORY_LIMIT=15\n"
         "CONTEXT_WARN_THRESHOLD=150000\n"
@@ -154,16 +142,16 @@ def run_setup(env_path: Path) -> int:
     print(f"\n✅ Konfigurasi disimpan ke {env_path} (mode 600).")
 
     if _prompt_bool("Generate file systemd service (codex-gateway.service)?", default=True):
-        _write_or_install_service(install_prompt=True)
+        _write_or_install_service(env_path, install_prompt=True)
 
     print("\nJalankan bot sekarang dengan:")
-    print(f"  {sys.executable} {PROJECT_ROOT / 'gateway.py'} start")
+    print("  " + start_command(PROJECT_ROOT, Path(sys.executable), "codex", env_path))
     return 0
 
 
-def _write_or_install_service(*, install_prompt: bool = False) -> Path:
+def _write_or_install_service(env_path: Path, *, install_prompt: bool = False) -> Path:
     user = os.getenv("USER", "root")
-    unit_text = render_systemd_unit(PROJECT_ROOT, Path(sys.executable), user)
+    unit_text = render_systemd_unit(PROJECT_ROOT, Path(sys.executable), user, env_path)
     unit_out = PROJECT_ROOT / "codex-gateway.service"
     unit_out.write_text(unit_text, encoding="utf-8")
     print(f"📄 File systemd unit dibuat di: {unit_out}")
@@ -181,7 +169,10 @@ def _write_or_install_service(*, install_prompt: bool = False) -> Path:
 
 def run_start(env_path: Path) -> int:
     try:
-        config = load_config(env_path if env_path.exists() else None)
+        config = load_config(env_path)
+        # Keep the selected environment available to CLI subprocesses and MCP.
+        if env_path.is_file():
+            load_dotenv(env_path, override=True)
     except ValueError as exc:
         print(f"❌ Configuration error: {exc}", file=sys.stderr)
         return 1
@@ -199,25 +190,10 @@ def run_start(env_path: Path) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Codex Discord Gateway CLI")
-    parser.add_argument(
-        "command",
-        nargs="?",
-        default="start",
-        choices=["setup", "start", "service"],
-        help="Subcommand to execute",
-    )
-    parser.add_argument(
-        "--env-file",
-        default=str(PROJECT_ROOT / ".env"),
-        help="Path to .env file",
-    )
-    args = parser.parse_args(argv)
-    env_path = Path(args.env_file).expanduser()
-
-    if args.command == "setup":
+    command, env_path = parse_args(argv, PROJECT_ROOT, "codex")
+    if command == "setup":
         return run_setup(env_path)
-    if args.command == "service":
-        _write_or_install_service(install_prompt=True)
+    if command == "service":
+        _write_or_install_service(env_path, install_prompt=True)
         return 0
     return run_start(env_path)
